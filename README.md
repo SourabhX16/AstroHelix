@@ -112,7 +112,7 @@ An on-board deployment is future scope and is not implemented or tested in this 
 
 ## Team
 
-- <name> — <role>
-- <name> — <role>
-- <name> — <role>
-- <name> — <role>
+Sourabh Patne
+Saloni Jain
+Shlok Pandey
+Tanisha Rai
