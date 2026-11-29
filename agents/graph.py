@@ -14,6 +14,8 @@ import logging
 import operator
 import queue as queue_module
 import time
+import socket
+from urllib.parse import urlparse
 from dataclasses import dataclass, field
 from typing import Annotated, Any, Dict, List, Literal, Optional, Sequence, TypedDict
 
@@ -24,11 +26,11 @@ from langchain_core.messages import (
     SystemMessage,
     ToolMessage,
 )
-from langchain_openai import ChatOpenAI
+from langchain_core.language_models.chat_models import BaseChatModel
 from langgraph.graph import END, StateGraph
-from langgraph.prebuilt import ToolNode
 
 from agents.config import LLMConfig
+from agents.llm import make_llm
 from agents.prompts import (
     ANALYST_PROMPT,
     OPS_BRIEF_PROMPT,
@@ -43,52 +45,13 @@ from agents.tools import (
     SAFETY_TOOLS,
     SCOUT_TOOLS,
     assess_risk,
-    execute_maneuver_on_satellite,
+    execute_recommended_maneuver,
     get_satellite_status,
     propagate_satellite_orbit,
 )
+from api.state import get_last_maneuver_search, get_recommended_maneuver, reset_maneuver_pipeline_state
 
 logger = logging.getLogger("astro_helix.agents.graph")
-
-# Synthetic reasoning strings displayed in the terminal while the LLM processes.
-# Cycles per-agent so each shows domain-appropriate "thinking" lines.
-SYNTHETIC_THOUGHTS: Dict[str, List[str]] = {
-    "scout": [
-        "Scanning TLE catalog for close-approach objects...",
-        "Cross-referencing conjunction database with active satellites...",
-        "Filtering debris objects by orbital regime...",
-        "Checking Space-Track CDM alerts...",
-    ],
-    "analyst": [
-        "Computing miss-distance probability density...",
-        "Propagating covariance matrices through encounter window...",
-        "Evaluating Pc via Monte-Carlo sampling...",
-        "Assessing relative velocity and geometry at TCA...",
-    ],
-    "planner": [
-        "Generating candidate delta-V maneuver profiles...",
-        "Evaluating fuel-optimal avoidance trajectories...",
-        "Checking station-keeping budget constraints...",
-        "Ranking maneuver options by risk reduction...",
-    ],
-    "safety": [
-        "Verifying maneuver does not create secondary conjunctions...",
-        "Checking debris-generation risk of proposed trajectory...",
-        "Validating compliance with space-safety guidelines...",
-        "Assessing re-entry corridor clearance...",
-    ],
-    "ops_brief": [
-        "Compiling operator decision summary...",
-        "Formatting timeline and action items...",
-        "Synthesizing risk assessment into brief...",
-    ],
-    "astro_helix": [
-        "Analyzing orbital conjunction geometry...",
-        "Running physics propagation for threat assessment...",
-        "Evaluating avoidance maneuver candidates...",
-        "Compiling operator-ready brief...",
-    ],
-}
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -108,13 +71,16 @@ class AgentState(TypedDict):
     ops_brief: Optional[str]
     # Event stream for real-time UI updates
     events: Annotated[List[Dict[str, Any]], operator.add]
+    pipeline_error: Optional[bool]
+    recommended_maneuver: Optional[Dict[str, Any]]
 
 
 # ─────────────────────────────────────────────────────────────────────────
 # Agent node factory
 # ─────────────────────────────────────────────────────────────────────────
 def _create_agent_node(
-    llm: ChatOpenAI,
+    llm: BaseChatModel,
+    config: LLMConfig,
     system_prompt: str,
     tools: list,
     agent_name: str,
@@ -130,7 +96,7 @@ def _create_agent_node(
     4. Emits events for real-time streaming via event_queue
     """
     llm_with_tools = llm.bind_tools(tools) if tools else llm
-    tool_node = ToolNode(tools) if tools else None
+    tools_by_name = {getattr(tool, "name", ""): tool for tool in tools}
 
     def _emit(event: dict, events: list):
         """Push event to both the local list and the real-time queue."""
@@ -143,11 +109,21 @@ def _create_agent_node(
         t0 = time.time()
         events: List[Dict[str, Any]] = []
 
+        if state.get("pipeline_error"):
+            return {"messages": [], "current_agent": next_agent or agent_name, "events": []}
+
         _emit({
             "type": "agent_start",
             "agent": agent_name,
+            "llm_provider": config.provider,
             "timestamp": time.time(),
         }, events)
+        if config.provider == "scripted" and agent_name in {"scout", "astro_helix"}:
+            _emit({
+                "type": "info",
+                "message": "LLM provider: scripted policy (no AI model)",
+                "timestamp": time.time(),
+            }, events)
 
         # Build messages: system prompt + all prior messages + handoff context
         msgs: List[BaseMessage] = [SystemMessage(content=system_prompt)]
@@ -172,7 +148,9 @@ def _create_agent_node(
                 break
 
         # Tool-calling loop
-        max_iterations = 10
+        max_iterations = config.max_iterations
+        executed_calls: dict[tuple[str, str], str] = {}
+        exhausted_with_tools = False
         for iteration in range(max_iterations):
             _emit({
                 "type": "llm_call",
@@ -181,23 +159,44 @@ def _create_agent_node(
                 "timestamp": time.time(),
             }, events)
 
-            # Synthetic reasoning — gives the operator something to read while the LLM works
-            thoughts = SYNTHETIC_THOUGHTS.get(agent_name, ["Processing..."])
             _emit({
                 "type": "thinking",
                 "agent": agent_name,
-                "text": thoughts[iteration % len(thoughts)],
+                "text": "waiting for model response...",
                 "timestamp": time.time(),
             }, events)
 
-            response = llm_with_tools.invoke(msgs)
+            try:
+                response = llm_with_tools.invoke(msgs)
+            except Exception as exc:
+                status = getattr(exc, "status_code", None) or getattr(getattr(exc, "response", None), "status_code", None)
+                text = str(exc)
+                host = urlparse(config.base_url).hostname or "configured endpoint"
+                lowered = text.lower()
+                if status in (401, 403):
+                    kind, message = "llm_auth", f"Authentication failed for LLM host {host}."
+                elif status in (400, 422):
+                    kind = "llm_bad_request"
+                    safe = text[:300]
+                    safe = __import__("re").sub(r"(?i)(api[_ -]?key|authorization|bearer)\s*[:=]?\s*[^\s,;]+", r"\1=[redacted]", safe)
+                    if config.api_key and config.api_key != "not-needed":
+                        safe = safe.replace(config.api_key, "[redacted]")
+                    safe = " ".join(safe.split())
+                    message = f"LLM host {host} rejected the request: {safe}"
+                elif isinstance(exc, (ConnectionError, TimeoutError, socket.gaierror)) or any(term in lowered for term in ("connect", "timeout", "timed out", "name or service", "dns", "refused")):
+                    kind, message = "llm_unreachable", f"Could not reach LLM host {host}."
+                else:
+                    kind, message = "llm_other", f"LLM request failed at host {host}."
+                _emit({"type": "error", "error_kind": kind, "message": message, "timestamp": time.time()}, events)
+                return {"messages": [AIMessage(content=message, name=agent_name)], output_key: message,
+                        "current_agent": next_agent or agent_name, "events": events, "pipeline_error": True}
             msgs.append(response)
 
             # If no tool calls, we're done
             if not response.tool_calls:
                 break
 
-            # Execute tool calls
+            # Execute tool calls, replaying prior identical calls within this agent run.
             _emit({
                 "type": "tool_calls",
                 "agent": agent_name,
@@ -205,16 +204,41 @@ def _create_agent_node(
                 "timestamp": time.time(),
             }, events)
 
-            if tool_node:
+            if tools:
                 # Create a mini-state for the tool node
                 _TOOL_CAP = 800
-                tool_results = tool_node.invoke({"messages": msgs})
-                tool_msgs = tool_results.get("messages", [])
+                tool_msgs = []
+                for tc in response.tool_calls:
+                    tool_name = tc.get("name", "")
+                    args = tc.get("args", {})
+                    fingerprint = (tool_name, json.dumps(args, sort_keys=True, separators=(",", ":"), default=str))
+                    if fingerprint in executed_calls:
+                        result_text = "(duplicate call, result unchanged) " + executed_calls[fingerprint]
+                    else:
+                        try:
+                            result = tools_by_name[tool_name].invoke(args)
+                            result_text = result if isinstance(result, str) else json.dumps(result, default=str)
+                        except Exception as exc:
+                            result_text = json.dumps({"error": str(exc)})
+                        executed_calls[fingerprint] = result_text
+                    tool_msgs.append(ToolMessage(content=result_text, name=tool_name, tool_call_id=tc.get("id", "")))
+                # Preserve complete structured outputs for the deterministic offline
+                # model before truncating conversation context for hosted models.
+                if hasattr(llm_with_tools, "memory"):
+                    for raw_tm in tool_msgs:
+                        if isinstance(raw_tm, ToolMessage):
+                            try:
+                                parsed_tool_result = json.loads(raw_tm.content) if isinstance(raw_tm.content, str) else {}
+                                llm_with_tools.memory[raw_tm.name] = parsed_tool_result
+                                llm_with_tools.memory.setdefault("_tool_history", []).append((raw_tm.name, parsed_tool_result))
+                            except (TypeError, json.JSONDecodeError):
+                                pass
                 # Truncate tool outputs to stay within token budget
                 for tm in tool_msgs:
                     if isinstance(tm, ToolMessage) and isinstance(tm.content, str) and len(tm.content) > _TOOL_CAP:
                         tm.content = tm.content[:_TOOL_CAP] + "...[truncated]"
                 msgs.extend(tool_msgs)
+                exhausted_with_tools = iteration == max_iterations - 1 and bool(response.tool_calls)
 
                 for tm in tool_msgs:
                     if isinstance(tm, ToolMessage):
@@ -224,12 +248,12 @@ def _create_agent_node(
                             "tool": tm.name,
                             "timestamp": time.time(),
                             # Truncate large outputs for event stream
-                            "summary": tm.content[:200] if isinstance(tm.content, str) else str(tm.content)[:200],
+                            "summary": tm.content[:1200] if tm.name in {"execute_maneuver_on_satellite", "execute_recommended_maneuver"} and isinstance(tm.content, str) else (tm.content[:200] if isinstance(tm.content, str) else str(tm.content)[:200]),
                         }, events)
 
                         # When a maneuver is executed, emit post-maneuver state
                         # so the frontend can update the globe visualization.
-                        if tm.name == "execute_maneuver_on_satellite":
+                        if tm.name in {"execute_maneuver_on_satellite", "execute_recommended_maneuver"}:
                             try:
                                 from api.state import get_satellite as _get_sat
                                 _sat = _get_sat()
@@ -241,20 +265,51 @@ def _create_agent_node(
                                         _dv = _res["delta_v"]
                                 except Exception:
                                     pass
-                                _emit({
+                                if _res.get("executed") is True:
+                                    _emit({
                                     "type": "maneuver_executed",
                                     "agent": agent_name,
                                     "timestamp": time.time(),
                                     "position": _sat.position.tolist(),
                                     "velocity": _sat.velocity.tolist(),
                                     "delta_v": _dv,
-                                }, events)
+                                    }, events)
                             except Exception:
                                 pass
 
-        # Extract final response
-        final_content = msgs[-1].content if msgs else ""
+                        if tm.name in {
+                            "record_recommended_maneuver", "check_maneuver_feasibility",
+                            "check_maneuver_constraints", "record_safety_verdict",
+                            "execute_recommended_maneuver", "execute_maneuver_on_satellite",
+                        }:
+                            _emit({
+                                "type": "recommended_maneuver",
+                                "agent": agent_name,
+                                "stage": tm.name,
+                                "recommended_maneuver": get_recommended_maneuver(),
+                                "timestamp": time.time(),
+                            }, events)
+                        if tm.name == "propose_avoidance_maneuvers":
+                            _emit({
+                                "type": "maneuver_search",
+                                "agent": agent_name,
+                                "search": get_last_maneuver_search(),
+                                "timestamp": time.time(),
+                            }, events)
 
+        if exhausted_with_tools:
+            _emit({"type": "iteration_limit", "agent": agent_name, "timestamp": time.time()}, events)
+            _emit({"type": "llm_call", "agent": agent_name, "iteration": max_iterations + 1, "final": True, "timestamp": time.time()}, events)
+            try:
+                final_response = llm.invoke(msgs + [SystemMessage(content="Iteration limit reached. Write your final report now, using only the tool results above. No more tool calls.")])
+                msgs.append(final_response)
+            except Exception as exc:
+                logger.warning("[%s] final report call after iteration cap failed: %s", agent_name, exc)
+
+        # Extract final response
+        final_content = msgs[-1].content if msgs and isinstance(msgs[-1], AIMessage) else ""
+        if isinstance(final_content, (dict, list)):
+            final_content = json.dumps(final_content, default=str)
         elapsed = time.time() - t0
         _emit({
             "type": "agent_complete",
@@ -279,6 +334,7 @@ def _create_agent_node(
             output_key: final_content,
             "current_agent": next_agent or agent_name,
             "events": events,
+            "recommended_maneuver": get_recommended_maneuver(),
         }
 
     return agent_node
@@ -300,28 +356,28 @@ def build_avoidance_graph(
     if config is None:
         config = LLMConfig.from_env()
 
-    llm = ChatOpenAI(**config.to_llm_kwargs())
+    llm = make_llm(config)
 
     # Create agent nodes
     scout_node = _create_agent_node(
-        llm, SCOUT_PROMPT, SCOUT_TOOLS, "scout", "scout_output", "analyst",
+        llm, config, SCOUT_PROMPT, SCOUT_TOOLS, "scout", "scout_output", "analyst",
         event_queue=event_queue,
     )
     analyst_node = _create_agent_node(
-        llm, ANALYST_PROMPT, ANALYST_TOOLS, "analyst", "analyst_output", "planner",
+        llm, config, ANALYST_PROMPT, ANALYST_TOOLS, "analyst", "analyst_output", "planner",
         event_queue=event_queue,
     )
     planner_node = _create_agent_node(
-        llm, PLANNER_PROMPT, PLANNER_TOOLS, "planner", "planner_output", "safety",
+        llm, config, PLANNER_PROMPT, PLANNER_TOOLS, "planner", "planner_output", "safety",
         event_queue=event_queue,
     )
     safety_node = _create_agent_node(
-        llm, SAFETY_PROMPT, SAFETY_TOOLS, "safety", "safety_output", "ops_brief",
+        llm, config, SAFETY_PROMPT, SAFETY_TOOLS, "safety", "safety_output", "ops_brief",
         event_queue=event_queue,
     )
-    OPS_BRIEF_TOOLS = [assess_risk, execute_maneuver_on_satellite, get_satellite_status, propagate_satellite_orbit]
+    OPS_BRIEF_TOOLS = [assess_risk, execute_recommended_maneuver, get_satellite_status, propagate_satellite_orbit]
     ops_brief_node = _create_agent_node(
-        llm, OPS_BRIEF_PROMPT, OPS_BRIEF_TOOLS, "ops_brief", "ops_brief", None,
+        llm, config, OPS_BRIEF_PROMPT, OPS_BRIEF_TOOLS, "ops_brief", "ops_brief", None,
         event_queue=event_queue,
     )
 
@@ -359,10 +415,10 @@ def build_single_agent_graph(
     if config is None:
         config = LLMConfig.from_env()
 
-    llm = ChatOpenAI(**config.to_llm_kwargs())
+    llm = make_llm(config)
 
     SINGLE_AGENT_PROMPT = """You are Astro Helix, an AI collision avoidance copilot for satellites.
-You run on an NVIDIA edge AI device providing low-latency, local collision avoidance planning.
+You are part of a software simulation of on-board collision-avoidance autonomy.
 
 You have access to physics tools that compute real orbital mechanics. NEVER guess numbers.
 Always call tools to get actual data.
@@ -377,7 +433,7 @@ When asked to analyze threats or plan avoidance:
 Be concise and actionable. Satellite operators need clear decisions, not essays."""
 
     agent_node = _create_agent_node(
-        llm, SINGLE_AGENT_PROMPT, ALL_TOOLS, "astro_helix", "ops_brief", None,
+        llm, config, SINGLE_AGENT_PROMPT, ALL_TOOLS, "astro_helix", "ops_brief", None,
         event_queue=event_queue,
     )
 
@@ -408,6 +464,8 @@ def run_avoidance_pipeline(
     Returns:
         dict with ops_brief, events, and intermediate outputs
     """
+    config = config or LLMConfig.from_env()
+    reset_maneuver_pipeline_state()
     if mode == "multi":
         graph = build_avoidance_graph(config)
     else:
@@ -422,6 +480,8 @@ def run_avoidance_pipeline(
         "safety_output": None,
         "ops_brief": None,
         "events": [],
+        "pipeline_error": False,
+        "recommended_maneuver": None,
     }
 
     result = graph.invoke(initial_state, {"recursion_limit": 50})
@@ -433,6 +493,7 @@ def run_avoidance_pipeline(
         "planner_output": result.get("planner_output"),
         "safety_output": result.get("safety_output"),
         "events": result.get("events", []),
+        "recommended_maneuver": result.get("recommended_maneuver"),
     }
 
 
@@ -449,7 +510,9 @@ async def stream_avoidance_pipeline(
     async SSE generator in real time, instead of batching per-node.
     """
     eq: queue_module.Queue = queue_module.Queue()
+    config = config or LLMConfig.from_env()
 
+    reset_maneuver_pipeline_state()
     if mode == "multi":
         graph = build_avoidance_graph(config, event_queue=eq)
     else:
@@ -464,6 +527,8 @@ async def stream_avoidance_pipeline(
         "safety_output": None,
         "ops_brief": None,
         "events": [],
+        "pipeline_error": False,
+        "recommended_maneuver": None,
     }
 
     done = asyncio.Event()
@@ -472,8 +537,9 @@ async def stream_avoidance_pipeline(
         try:
             async for _chunk in graph.astream(initial_state, {"recursion_limit": 50}):
                 pass  # events are pushed to the queue from inside nodes
-        except Exception as e:
-            eq.put({"type": "error", "message": str(e), "timestamp": time.time()})
+        except Exception:
+            host = urlparse((config or LLMConfig.from_env()).base_url).hostname or "configured endpoint"
+            eq.put({"type": "error", "error_kind": "llm_other", "message": f"LLM pipeline failed at host {host}.", "timestamp": time.time()})
         finally:
             done.set()
 
